@@ -1,0 +1,10 @@
+16:46:42 **** Incremental Build of configuration Debug for project HMS-STM32F407-Minimal-HAL-Assessment ****
+make -j20 all 
+arm-none-eabi-size   HMS-STM32F407-Minimal-HAL-Assessment.elf 
+   text	   data	    bss	    dec	    hex	filename
+  49000	    476	   2324	  51800	   ca58	HMS-STM32F407-Minimal-HAL-Assessment.elf
+Finished building: default.size.stdout
+ 
+
+16:46:43 Build Finished. 0 errors, 0 warnings. (took 285ms)
+

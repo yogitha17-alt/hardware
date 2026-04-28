@@ -1,0 +1,499 @@
+#include "state.h"
+
+#include <stdio.h>   // printf, scanf, sprintf, sscanf
+#include <stdlib.h>  // atof
+#include <string.h>  // strlen
+
+/*This file is for any additional functions. All main logic is in main.c*/
+
+
+/*Global Variables*/
+SystemState currentState = STATE_INITIAL;
+BlindConfig config;
+float currentAngle = 0.0f;
+extern UART_HandleTypeDef huart1;
+TIM_HandleTypeDef  htim4;
+ADC_HandleTypeDef  hadc1;
+I2C_HandleTypeDef  hi2c1;
+RTC_HandleTypeDef  hrtc;
+
+/* UART Helpers --------------------------------------------------------------*/
+/*void UART_print(const char *msg) {
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
+}
+
+void uartreadline(char *buf, int maxLen) {
+    int i = 0;
+    uint8_t ch;
+    while (i < maxLen - 1) {
+        HAL_UART_Receive(&huart1, &ch, 1, HAL_MAX_DELAY);
+        if (ch == '\r' || ch == '\n') break;
+        buf[i++] = ch;
+    }
+    buf[i] = '\0';
+}*/
+
+
+int __io_getchar(void)
+{
+/* Local Variable */
+int ch = 0;
+/* Clear the Overrun flag just before receiving the first character */
+__HAL_UART_CLEAR_OREFLAG(&huart1);
+/* Wait for reception of a character on the USART RX line and echo this
+* character on console */
+HAL_UART_Receive(&huart1, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
+if(ch == '\r')
+{
+HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
+ch = '\n';
+}
+HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
+return ch;
+}
+
+int __io_putchar(int ch)
+{
+HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
+return ch;
+}
+
+
+/* LED Helpers ---------------------------------------------------------------*/
+void LED_AllOff(void) {
+    HAL_GPIO_WritePin(GPIOD, LED_ORANGE|LED_GREEN|LED_RED|LED_BLUE, GPIO_PIN_RESET);
+}
+
+void LED_Set(uint16_t pin, GPIO_PinState state) {
+    HAL_GPIO_WritePin(GPIOD, pin, state);
+}
+
+void LED_Chase(void) {
+    uint16_t leds[4] = {LED_GREEN, LED_ORANGE, LED_RED, LED_BLUE};
+    for (int i = 0; i < 4; i++) {
+        LED_AllOff();
+        LED_Set(leds[i], GPIO_PIN_SET);
+        HAL_Delay(250);
+    }
+}
+
+/* Non-blocking flash example */
+void LED_Flash500(uint16_t pin) {
+    static uint32_t lastTick = 0;
+    static uint8_t  ledOn    = 0;
+
+    if (HAL_GetTick() - lastTick >= 500) {
+        lastTick = HAL_GetTick();
+        ledOn = !ledOn;
+        LED_AllOff();
+        if (ledOn) LED_Set(pin, GPIO_PIN_SET);
+    }
+}
+
+void LED_Flash125(uint16_t pin) {
+	static uint32_t lastTick = 0;
+	    static uint8_t  ledOn    = 0;
+
+	    if (HAL_GetTick() - lastTick >= 125) {
+	        lastTick = HAL_GetTick();
+	        ledOn = !ledOn;
+	        LED_AllOff();
+	        if (ledOn) LED_Set(pin, GPIO_PIN_SET);
+	    }
+}
+
+/* Servo Helpers -------------------------------------------------------------*/
+void Servo_SetAngle(float angle) {
+    if (angle < 0)   angle = 0;
+    if (angle > 180) angle = 180;
+    currentAngle = angle;
+    uint32_t pulse = (uint32_t)((angle / 180.0f) * 1000.0f + 1000.0f);
+    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, pulse);
+}
+
+void Servo_MoveSmoothly(float targetAngle) {
+    static uint32_t lastTick = 0;
+    static float    stepSize = 0.0f;
+    static uint8_t  savedTarget   = -1.0f;
+
+    /* recalculate when a new target is set */
+    if (targetAngle != savedTarget) {
+    		savedTarget = targetAngle;
+    		stepSize = (targetAngle - currentAngle) / 50.0f;
+    }
+
+    uint32_t stepInterval = (uint32_t)((config.dampPeriod * 1000.0f) / 50.0f);
+
+    if (HAL_GetTick() - lastTick >= stepInterval) {
+        lastTick = HAL_GetTick();
+
+        /* check if close enough to stop */
+        if (currentAngle < targetAngle - 1.0f) {
+            currentAngle += stepSize;
+        } else if (currentAngle > targetAngle + 1.0f) {
+            currentAngle += stepSize; /* stepSize is negative here */
+        } else {
+            currentAngle = targetAngle; /* snap to final position */
+            }
+
+        Servo_SetAngle(currentAngle);
+    }
+}
+
+/* Button Helper -------------------------------------------------------------*/
+int Button_IsPressed(void) {
+    return HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET;
+}
+
+/* ADC Init ------------------------------------------------------------------*/
+void MX_ADC1_Init(void) {
+    ADC_ChannelConfTypeDef sConfig = {0};
+    hadc1.Instance                   = ADC1;
+    hadc1.Init.ClockPrescaler        = ADC_CLOCK_SYNC_PCLK_DIV4;
+    hadc1.Init.Resolution            = ADC_RESOLUTION_12B;
+    hadc1.Init.ScanConvMode          = DISABLE;
+    hadc1.Init.ContinuousConvMode    = DISABLE;
+    hadc1.Init.ExternalTrigConvEdge  = ADC_EXTERNALTRIGCONVEDGE_NONE;
+    hadc1.Init.DataAlign             = ADC_DATAALIGN_RIGHT;
+    hadc1.Init.NbrOfConversion       = 1;
+    HAL_ADC_Init(&hadc1);
+    sConfig.Channel      = ADC_CHANNEL_1;
+    sConfig.Rank         = 1;
+    sConfig.SamplingTime = ADC_SAMPLETIME_84CYCLES;
+    HAL_ADC_ConfigChannel(&hadc1, &sConfig);
+}
+
+/* ADC Read ------------------------------------------------------------------*/
+float ADC_ReadVoltage(void) {
+    HAL_ADC_Start(&hadc1);
+    HAL_ADC_PollForConversion(&hadc1, HAL_MAX_DELAY);
+    uint32_t raw = HAL_ADC_GetValue(&hadc1);
+    HAL_ADC_Stop(&hadc1);
+    return ((float)raw / 4095.0f) * 3.3f;
+}
+
+/* Angle Calculator ----------------------------------------------------------*/
+float Calculate_Angle(float voltage) {
+    if (voltage >= config.maxLux) return 180.0f;
+    if (voltage <= config.minLux) return 0.0f;
+    float ratio = (voltage - config.minLux) / (config.maxLux - config.minLux);
+    return ratio * 180.0f;
+}
+
+/* I2C Init ------------------------------------------------------------------*/
+void MX_I2C1_Init(void) {
+    hi2c1.Instance              = I2C1;
+    hi2c1.Init.ClockSpeed       = 100000;
+    hi2c1.Init.DutyCycle        = I2C_DUTYCYCLE_2;
+    hi2c1.Init.OwnAddress1      = 0;
+    hi2c1.Init.AddressingMode   = I2C_ADDRESSINGMODE_7BIT;
+    hi2c1.Init.DualAddressMode  = I2C_DUALADDRESS_DISABLE;
+    hi2c1.Init.GeneralCallMode  = I2C_GENERALCALL_DISABLE;
+    hi2c1.Init.NoStretchMode    = I2C_NOSTRETCH_DISABLE;
+    HAL_I2C_Init(&hi2c1);
+}
+
+/* I2C Helpers ---------------------------------------------------------------*/
+void I2C_SendAngle(float angle) {
+    uint8_t data = (uint8_t)angle;
+    HAL_I2C_Master_Transmit(&hi2c1, I2C_DEVICE_ADDR << 1, &data, 1, 100);
+}
+
+float I2C_ReceiveAngle(void) {
+    uint8_t data = 0;
+    HAL_StatusTypeDef status = HAL_I2C_Master_Receive(&hi2c1, I2C_DEVICE_ADDR << 1, &data, 1, 100);
+    if (status == HAL_OK && data <= 180) {
+        return (float)data;
+    }
+    return -1.0f;
+}
+
+/* RTC Init ------------------------------------------------------------------*/
+void MX_RTC_Init(void) {
+    hrtc.Instance            = RTC;
+    hrtc.Init.HourFormat     = RTC_HOURFORMAT_24;
+    hrtc.Init.AsynchPrediv   = 127;
+    hrtc.Init.SynchPrediv    = 255;
+    hrtc.Init.OutPut         = RTC_OUTPUT_DISABLE;
+    hrtc.Init.OutPutPolarity = RTC_OUTPUT_POLARITY_HIGH;
+    hrtc.Init.OutPutType     = RTC_OUTPUT_TYPE_OPENDRAIN;
+    HAL_RTC_Init(&hrtc);
+}
+
+/* RTC Helper ----------------------------------------------------------------*/
+void RTC_GetTime(uint8_t *hh, uint8_t *mm, uint8_t *ss) {
+    RTC_TimeTypeDef sTime = {0};
+    RTC_DateTypeDef sDate = {0};
+    HAL_RTC_GetTime(&hrtc, &sTime, RTC_FORMAT_BIN);
+    HAL_RTC_GetDate(&hrtc, &sDate, RTC_FORMAT_BIN);
+    *hh = sTime.Hours;
+    *mm = sTime.Minutes;
+    *ss = sTime.Seconds;
+}
+
+/* GPIO Init -----------------------------------------------------------------*/
+void MX_GPIO_Init(void) {
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_GPIOD_CLK_ENABLE();
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15, GPIO_PIN_RESET);
+    GPIO_InitStruct.Pin   = GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15;
+    GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull  = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
+    GPIO_InitStruct.Pin  = GPIO_PIN_0;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+}
+
+/* UART Init -----------------------------------------------------------------*/
+void MX_USART1_UART_Init(void) {
+	GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+	    __HAL_RCC_USART1_CLK_ENABLE();
+	    __HAL_RCC_GPIOB_CLK_ENABLE();
+
+	    GPIO_InitStruct.Pin       = GPIO_PIN_6 | GPIO_PIN_7;
+	    GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
+	    GPIO_InitStruct.Pull      = GPIO_NOPULL;
+	    GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+	    GPIO_InitStruct.Alternate = GPIO_AF7_USART1;
+	    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+	    huart1.Instance          = USART1;
+	    huart1.Init.BaudRate     = 115200;
+	    huart1.Init.WordLength   = UART_WORDLENGTH_8B;
+	    huart1.Init.StopBits     = UART_STOPBITS_1;
+	    huart1.Init.Parity       = UART_PARITY_NONE;
+	    huart1.Init.Mode         = UART_MODE_TX_RX;
+	    huart1.Init.HwFlowCtl    = UART_HWCONTROL_NONE;
+	    huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+	    HAL_UART_Init(&huart1);
+}
+
+
+
+/* TIM4 PWM Init -------------------------------------------------------------*/
+void MX_TIM4_Init(void) {
+    TIM_OC_InitTypeDef sConfigOC = {0};
+    htim4.Instance               = TIM4;
+    htim4.Init.Prescaler         = 167;
+    htim4.Init.CounterMode       = TIM_COUNTERMODE_UP;
+    htim4.Init.Period            = 19999;
+    htim4.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
+    htim4.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    HAL_TIM_PWM_Init(&htim4);
+    sConfigOC.OCMode       = TIM_OCMODE_PWM1;
+    sConfigOC.Pulse        = 1500;
+    sConfigOC.OCPolarity   = TIM_OCPOLARITY_HIGH;
+    sConfigOC.OCFastMode   = TIM_OCFAST_DISABLE;
+    HAL_TIM_PWM_ConfigChannel(&htim4, &sConfigOC, TIM_CHANNEL_1);
+    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
+}
+
+/* Initial State -------------------------------------------------------------*/
+void Initial_State(void) {
+    LED_AllOff();
+    LED_Set(LED_ORANGE, GPIO_PIN_SET);
+    printf("=== INITIAL STATE ===\r\n");
+    printf("Blinds closing to 100% (180 degrees)...\r\n");
+    Servo_SetAngle(180.0f);
+
+    char buf[64];
+    float val;
+
+    do {
+        printf("Enter max light intensity (V, blinds fully closed): ");
+        scanf(buf, sizeof(buf));
+        val = atof(buf);
+        if (val <= 0 || val > 5.0f) printf("Invalid! Try again.\r\n");
+    } while (val <= 0 || val > 5.0f);
+    config.maxLux = val;
+
+    do {
+        printf("Enter min light intensity (V, blinds fully open): ");
+        scanf(buf, sizeof(buf));
+        val = atof(buf);
+        if (val <= 0 || val >= config.maxLux) printf("Invalid! Try again.\r\n");
+    } while (val <= 0 || val >= config.maxLux);
+    config.minLux = val;
+
+    do {
+        printf("Enter damping period (s): ");
+        scanf(buf, sizeof(buf));
+        val = atof(buf);
+        if (val <= 0) printf("Invalid! Try again.\r\n");
+    } while (val <= 0);
+    config.dampPeriod = val;
+
+    do {
+        printf("Enter upper hysteresis (V): ");
+        scanf(buf, sizeof(buf));
+        val = atof(buf);
+        if (val < 0) printf("Invalid! Try again.\r\n");
+    } while (val < 0);
+    config.hyperUpper = val;
+
+    do {
+        printf("Enter lower hysteresis (V): ");
+        scanf(buf, sizeof(buf));
+        val = atof(buf);
+        if (val < 0) printf("Invalid! Try again.\r\n");
+    } while (val < 0);
+    config.hyperLower = val;
+
+    do {
+        printf("Enter scene blind angle (0-180 degrees): ");
+        scanf(buf, sizeof(buf));
+        val = atof(buf);
+        if (val < 0 || val > 180) printf("Invalid! Try again.\r\n");
+    } while (val < 0 || val > 180);
+    config.sceneAngle = val;
+
+    uint8_t hh, mm, ss;
+    do {
+        printf("Enter open time (hh:mm:ss): ");
+        scanf(buf, sizeof(buf));
+    } while (sscanf(buf, "%hhu:%hhu:%hhu", &hh, &mm, &ss) != 3
+             || hh > 23 || mm > 59 || ss > 59);
+    config.openHH = hh; config.openMM = mm; config.openSS = ss;
+
+    do {
+        printf("Enter scene return time (hh:mm:ss): ");
+        scanf(buf, sizeof(buf));
+    } while (sscanf(buf, "%hhu:%hhu:%hhu", &hh, &mm, &ss) != 3
+             || hh > 23 || mm > 59 || ss > 59);
+    config.closeHH = hh; config.closeMM = mm; config.closeSS = ss;
+
+    printf("Configuration complete!\r\n");
+    printf("Press USER button to continue...\r\n");
+
+    while (Button_IsPressed() == 0) {
+        HAL_Delay(10);
+    }
+    currentState = STATE_AUTONOMOUS;
+}
+
+/* Autonomous State ----------------------------------------------------------*/
+void Autonomous_State(void) {
+    static float maxRecorded = 0.0f;
+    static float luxSum = 0.0f;
+    static uint32_t luxCount = 0;
+    static uint8_t entered = 0;
+
+    if (!entered) {
+        printf("=== AUTONOMOUS STATE ===\r\n");
+        entered = 1;
+    }
+
+    LED_Chase();
+
+    float voltage = ADC_ReadVoltage();
+    if (voltage > maxRecorded) maxRecorded = voltage;
+    luxSum += voltage;
+    luxCount++;
+    float average = luxSum / luxCount;
+
+    float range = config.maxLux - config.minLux;
+    float percent = ((voltage - config.minLux) / range) * 100.0f;
+    if (percent < 0)   percent = 0;
+    if (percent > 100) percent = 100;
+
+    float targetAngle = Calculate_Angle(voltage);
+    float diff = targetAngle - currentAngle;
+    if (diff > config.hyperUpper || diff < -config.hyperLower) {
+        Servo_MoveSmoothly(targetAngle);
+    }
+
+    char buf[128];
+    sprintf(buf, "Angle: %.1f deg | Lux: %.3fV | %.1f%% | Max: %.3fV | Avg: %.3fV\r\n",
+            currentAngle, voltage, percent, maxRecorded, average);
+    printf(buf);
+    I2C_SendAngle(currentAngle);
+
+    if (Button_IsPressed()) {
+        HAL_Delay(50);
+        maxRecorded = 0.0f;
+        luxSum = 0.0f;
+        luxCount = 0;
+        entered = 0;
+        currentState = STATE_MANUAL;
+    }
+}
+
+/* Manual State --------------------------------------------------------------*/
+void Manual_State(void) {
+    static uint8_t entered = 0;
+    if (!entered) {
+        printf("=== MANUAL STATE ===\r\n");
+        entered = 1;
+    }
+
+    LED_Flash500(LED_BLUE);
+
+    float receivedAngle = I2C_ReceiveAngle();
+    if (receivedAngle >= 0 && receivedAngle <= 180) {
+        Servo_MoveSmoothly(receivedAngle);
+    }
+
+    char buf[64];
+    sprintf(buf, "Angle: %.1f deg\r\n", currentAngle);
+    printf(buf);
+    I2C_SendAngle(currentAngle);
+
+    if (Button_IsPressed()) {
+        HAL_Delay(50);
+        entered = 0;
+        currentState = STATE_SCENE;
+    }
+}
+
+/* Scene State ---------------------------------------------------------------*/
+void Scene_State(void) {
+    static uint8_t entered = 0;
+    if (!entered) {
+        printf("=== SCENE STATE ===\r\n");
+        entered = 1;
+    }
+
+    LED_Flash500(LED_GREEN);
+
+    uint8_t hh, mm, ss;
+    RTC_GetTime(&hh, &mm, &ss);
+
+    static uint8_t openDone = 0;
+    if (hh == config.openHH && mm == config.openMM && !openDone) {
+        openDone = 1;
+        Servo_MoveSmoothly(0.0f);
+    } else if (hh == config.closeHH && mm == config.closeMM && ss == config.closeSS) {
+        openDone = 0;  // add this line
+        Servo_MoveSmoothly(config.sceneAngle);
+    }
+
+    char buf[64];
+    sprintf(buf, "Angle: %.1f deg | Time: %02d:%02d:%02d\r\n",
+            currentAngle, hh, mm, ss);
+    printf(buf);
+    I2C_SendAngle(currentAngle);
+
+    if (Button_IsPressed()) {
+        HAL_Delay(50);
+        entered = 0;
+        currentState = STATE_AUTONOMOUS;
+    }
+}
+
+/* Error State ---------------------------------------------------------------*/
+void Error_State(void) {
+    printf("=== ERROR STATE ===\r\n");
+    printf("Blinds closing to 180 degrees...\r\n");
+    Servo_SetAngle(180.0f);
+    printf("SYSTEM ERROR: Please reset the module to continue.\r\n");
+    while (1) {
+        LED_Flash125(LED_RED);
+    }
+}
